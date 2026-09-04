@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,21 @@ MIN_PREFERRED_FONT_SIZE = 44
 MAX_HORIZONTAL_SCALE = 1.75
 MIN_PREFERRED_HORIZONTAL_SCALE = 0.72
 SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+# The free Brittany files map accented codepoints onto their unaccented glyphs,
+# so the generator draws the missing marks itself with the same ink.
+ACCENT_MARKS = {
+    "á": "acute", "é": "acute", "í": "acute_dot", "ó": "acute", "ú": "acute",
+    "Á": "acute", "É": "acute", "Í": "acute_dot", "Ó": "acute", "Ú": "acute",
+    "ñ": "tilde", "Ñ": "tilde",
+}
+
+
+def strip_accents(text: str) -> str:
+    return "".join(
+        char for char in unicodedata.normalize("NFD", text)
+        if not unicodedata.combining(char)
+    )
 
 
 @dataclass(frozen=True)
@@ -157,10 +173,64 @@ def validate_invitation(
     return slug, names, envelope_name, title, description, witness_name
 
 
+def _draw_hand_accent(
+    draw: ImageDraw.ImageDraw,
+    mark: str,
+    center_x: float,
+    ink_top: float,
+    char_height: float,
+    stroke: int,
+) -> None:
+    """Draw the accent a missing glyph would carry, in the same ink colour."""
+
+    if mark == "acute":
+        width = 0.30 * char_height
+        y0 = ink_top - 0.12 * char_height
+        y1 = y0 - 0.36 * char_height
+        draw.line(
+            [(center_x - width / 2, y0), (center_x + width / 2, y1)],
+            fill=TEXT_COLOR,
+            width=stroke,
+        )
+    elif mark == "acute_dot":
+        # The base 'i' already carries its dot; draw the stroke over it so the
+        # pair reads as í instead of i with a dot and an accent above.
+        width = 0.34 * char_height
+        y0 = ink_top + 0.16 * char_height
+        y1 = ink_top - 0.30 * char_height
+        draw.line(
+            [(center_x - width / 2, y0), (center_x + width / 2, y1)],
+            fill=TEXT_COLOR,
+            width=stroke,
+        )
+    elif mark == "tilde":
+        width = 0.50 * char_height
+        y = ink_top - 0.12 * char_height
+        step = width / 4
+        draw.line(
+            [
+                (center_x - width / 2, y - 0.02 * width),
+                (center_x - step, y + 0.10 * width),
+                (center_x, y - 0.06 * width),
+                (center_x + step, y + 0.10 * width),
+                (center_x + width / 2, y - 0.02 * width),
+            ],
+            fill=TEXT_COLOR,
+            width=stroke,
+            joint="curve",
+        )
+
+
 def render_text_layer(text: str, font_path: Path) -> tuple[Image.Image, int]:
-    """Render tightly cropped text at the largest height-safe font size."""
+    """Render tightly cropped text at the largest height-safe font size.
+
+    Draws the accent marks that the free Brittany build lacks (its cmap maps
+    accented codepoints onto the plain glyphs) using per-character advances so
+    the marks stay exactly over their letters, kerning included.
+    """
 
     box_height = NAME_BOX[3] - NAME_BOX[1]
+    plain = strip_accents(text)
     selected_font: ImageFont.FreeTypeFont | None = None
     selected_bbox: tuple[int, int, int, int] | None = None
     selected_size = MAX_FONT_SIZE
@@ -169,7 +239,7 @@ def render_text_layer(text: str, font_path: Path) -> tuple[Image.Image, int]:
     # their real ink bounds rather than estimating from character count.
     for size in range(MAX_FONT_SIZE, 11, -1):
         font = ImageFont.truetype(str(font_path), size=size)
-        bbox = font.getbbox(text)
+        bbox = font.getbbox(plain)
         if bbox[3] - bbox[1] <= box_height - 6:
             selected_font = font
             selected_bbox = bbox
@@ -182,15 +252,36 @@ def render_text_layer(text: str, font_path: Path) -> tuple[Image.Image, int]:
     left, top, right, bottom = selected_bbox
     width = max(1, right - left)
     height = max(1, bottom - top)
-    padding = 5
+    # Ample canvas so hand-drawn accents on the first letter (which extends
+    # above the string's own ink box) are never clipped; cropped afterwards.
+    padding = 60
+    origin_x = padding - left
+    origin_y = padding - top
     layer = Image.new("RGBA", (width + padding * 2, height + padding * 2), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    draw.text(
-        (padding - left, padding - top),
-        text,
-        font=selected_font,
-        fill=TEXT_COLOR,
-    )
+    draw.text((origin_x, origin_y), plain, font=selected_font, fill=TEXT_COLOR)
+
+    # Overlay the missing marks. Prefix advances include kerning, matching the
+    # glyph positions used for the string render.
+    stroke = max(2, round(selected_size * 0.05))
+    pen = 0.0
+    for index, char in enumerate(plain):
+        mark = ACCENT_MARKS.get(text[index])
+        if mark:
+            bbox = selected_font.getbbox(char)
+            pen_x = origin_x + selected_font.getlength(plain[:index])
+            ink_left = pen_x + bbox[0]
+            ink_top_y = origin_y + bbox[1]
+            ink_bottom = origin_y + bbox[3]
+            _draw_hand_accent(
+                draw,
+                mark,
+                pen_x + (bbox[0] + bbox[2]) / 2,
+                ink_top_y,
+                max(1.0, ink_bottom - ink_top_y),
+                stroke,
+            )
+        pen += selected_font.getlength(char)
 
     alpha_box = layer.getchannel("A").getbbox()
     if alpha_box is None:
